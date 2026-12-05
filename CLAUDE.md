@@ -12,12 +12,19 @@ NCalc is a mathematical and logical expression evaluator library for .NET. It pa
 # Build the main library (multi-targeted: net472, netstandard2.0, net8.0, net9.0, net10.0, net11.0)
 dotnet build src/NCalc/NCalc.csproj
 
-# Run the full test suite (xUnit v3, net10.0)
+# Run the full test suite (xUnit v3 on Microsoft.Testing.Platform, net10.0 and net11.0)
 dotnet test test/NCalc.Tests/NCalc.Tests.csproj
+dotnet test test/NCalc.Tests/NCalc.Tests.csproj -f net11.0
 
-# Run tests by category
-dotnet test test/NCalc.Tests/NCalc.Tests.csproj --filter "Category=Serialization"
-dotnet test test/NCalc.Tests/NCalc.Tests.csproj --filter "Category=Math"
+# Filter tests: pass Microsoft.Testing.Platform options after `--`
+# (the VSTest-style `dotnet test --filter` is ignored and runs the whole suite)
+dotnet test test/NCalc.Tests/NCalc.Tests.csproj -- --filter-trait "Category=Serialization"
+dotnet test test/NCalc.Tests/NCalc.Tests.csproj -- --filter-method "*Pattern*"
+dotnet test test/NCalc.Tests/NCalc.Tests.csproj -- --filter-class "NCalc.Tests.MathTests"
+
+# Failed tests are not listed on the console; write an xUnit report to see them
+# (bin/Debug/<tfm>/TestResults/r.xml)
+dotnet test test/NCalc.Tests/NCalc.Tests.csproj -- --report-xunit --report-xunit-filename r.xml
 
 # Force a clean rebuild (useful if build caching causes stale binaries)
 dotnet build --no-incremental
@@ -39,13 +46,16 @@ src/
     Handlers/                     # Event handler delegates and args classes
     Cache/                        # WeakReference-based expression cache
     Exceptions/                   # NCalc-specific exception types
-    Reflection/                   # Reflection utilities (.NET targets only)
+    Logging/                      # Default logger factory and source-generated log messages
+    Reflection/                   # Reflection/LINQ helpers used by the lambda compiler
   Plugins/
     NCalc.MemoryCache/            # Microsoft.Extensions.Caching.Memory cache plugin
     NCalc.Antlr/                  # Alternative ANTLR-based parser plugin
+targets/
+  AlliedBits.NCalc.targets        # Packaged MSBuild targets (turns dynamic arithmetic off in trimmed apps)
 test/
-  NCalc.Tests/                    # Main test suite
-  NCalc.Tests.AOT/                # AOT-specific tests
+  NCalc.Tests/                    # Main test suite (net10.0, net11.0)
+  NCalc.Tests.AOT/                # Subset of NCalc.Tests (linked sources) run without dynamic arithmetic
   NCalc.Benchmarks/               # BenchmarkDotNet performance tests
   NCalc.Play/                     # Playground/example project
 ```
@@ -76,13 +86,18 @@ All AST nodes inherit from `LogicalExpression`. Each node implements:
 
 When adding a new operator or type dispatch to evaluation, all 4 variants must be updated.
 
+Other `ILogicalExpressionVisitor<T>` implementations that also need a case for a new node or operator:
+- `LambdaExpressionVisitor` (compiles to LINQ expressions for `ToLambda`; runtime support in `LambdaRuntime*.cs`)
+- `SerializationVisitor` (AST back to expression text, configured by `SerializationContext`)
+- `ParameterExtractionVisitor`, `FunctionCallExtractionVisitor`, `FunctionDeclarationExtractionVisitor`
+
 ### AST Node Types
 
 - **Values**: `ValueExpression`, `Identifier`
-- **Operations**: `BinaryExpression` (45+ types), `UnaryExpression`, `TernaryExpression`
-- **Functions**: `FunctionCall`, `FunctionExpression`
-- **Collections**: `LogicalExpressionList`, `VectorExpression`
-- **Special**: `ImaginaryNumberExpression`, `PercentExpression`, `ExpressionGroup`, `StatementSequence`
+- **Operations**: `BinaryExpression` (38 `BinaryExpressionType` values incl. assignments, `WhileLoop`, `In`/`Like`, indexing), `UnaryExpression`, `TernaryExpression` (and its subclass `IfStatementExpression`)
+- **Functions**: `FunctionCall`, `FunctionExpression` (user-defined function declarations)
+- **Collections**: `LogicalExpressionList`, `VectorExpression` (declared in `Vector.cs`)
+- **Special**: `ImaginaryNumberExpression` (in `ComplexNumber.cs`), `PercentExpression` (in `Percent.cs`), `ExpressionGroup`, `StatementSequence`
 
 ### JSON Serialization
 
@@ -97,14 +112,14 @@ When adding a new operator or type dispatch to evaluation, all 4 variants must b
 - **NCalc**: `net472`, `netstandard2.0`, `net8.0`, `net9.0`, `net10.0`, `net11.0`
 - Native AOT and trimming are supported by the same assembly from net9.0 (`IsAotCompatible`): `ToLambda` and the lambda compiler are annotated `[RequiresDynamicCode]`/`[RequiresUnreferencedCode]`, and dynamic arithmetic (C# runtime binder, user-defined operators by reflection) is guarded by `DynamicArithmetic.IsDynamicCodeSupported && DynamicArithmetic.IsEnabled`; the switch `NCalc.DynamicArithmetic.IsSupported` is set to false in trimmed apps by `targets/AlliedBits.NCalc.targets`. Without dynamic arithmetic, `MathHelperOptions.AvoidDynamicFunctions` is true
 - `NCalc.Tests.AOT` runs a subset of the tests with that switch off (and can be published with Native AOT); its `AOT_COMPILATION` symbol only skips tests
-- `#if NET` guards modern .NET features (JSON polymorphism, `[JsonConstructor]`, etc.)
+- `#if NET` guards modern .NET features (the System.Text.Json converters, `[JsonConstructor]`, etc.)
 - `PolySharp` provides polyfills for `net472`/`netstandard2.0` targets
 
 ## Code Conventions
 
 ### Style
 - 4-space indentation, Allman brace style
-- File-scoped namespaces (`namespace NCalc.Domain;`)
+- File-scoped namespaces (`namespace NCalc.Domain;`) in new files; some older files (e.g. `Vector.cs`, `ComplexNumber.cs`, `Percent.cs`) still use block namespaces
 - `System` usings first, then external packages, then internal NCalc namespaces
 - Nullable reference types enabled project-wide (`<Nullable>enable</Nullable>`)
 - `sealed` on domain/leaf classes
@@ -118,15 +133,16 @@ When adding a new operator or type dispatch to evaluation, all 4 variants must b
 
 ### Helpers
 - `MathHelper` handles arithmetic, comparison, type conversion with overflow protection
-- `MathHelper.ConvertToBigDecimal()` is the safe way to convert `object?` MathHelper returns to `BigDecimal` (handles both `double` and `BigDecimal`)
+- `MathHelper.ConvertToBigDecimal(object)` is the safe way to convert a boxed numeric value to `BigDecimal` (all integer types, `BigInteger`, `float`/`double`/`decimal` and `BigDecimal`); use `MathHelper.DoubleToBigDecimal`/`DecimalToBigDecimal` rather than casts
 - `MathHelperOptions` is a runtime-only struct (wraps `CultureInfo` + `ExpressionOptions`) that should NOT be serialized; visitors reconstruct it from `LogicalExpression.Options` and `LogicalExpression.CultureInfo`
 
 ## Testing
 
 - **Framework**: xUnit v3 with `Microsoft.Testing.Platform`
 - **Categories**: `[Trait("Category", "...")]` - Math, Serialization, Evaluations, Advanced, etc.
-- **Test data**: `TheoryData<T1, T2>` subclasses in `test/NCalc.Tests/TestData/`
-- **Base class**: `TestBase` provides `CheckResult()` helper and common option sets
+- **Test data**: `TheoryData<...>` subclasses in `test/NCalc.Tests/TestData/`
+- **Base class**: `TestBase` provides the `CheckResult()` helper and the `BaseExpressionOptions` option set
+- **Target frameworks**: tests run on both net10.0 and net11.0; failures can be TFM-specific (.NET 11 changed some numeric behaviour)
 - **Cancellation**: Always use `TestContext.Current.CancellationToken` in test methods
 
 ## Key Dependencies
